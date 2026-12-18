@@ -8,6 +8,114 @@ From refinement.lib Require Import
     A specification counter, and an implementation replicated counter in
     which each node holds a set of increment IDs. *)
 
+(** ** Implementation: replicated counter *)
+Module Impl.
+
+  (* Represents a pair of unique id and value by which to increment. *)
+  Record Inc : Type := mkInc { iId : nat; iVal : nat }.
+
+  (* Typeclasses needed to use Inc with gmap and gset *)
+  #[global] Instance Inc_EqDecision : EqDecision Inc := ltac:(auto_eqdec).
+  #[global] Instance Inc_Countable : Countable Inc :=
+    inj_countable' (λ i, (i.(iId), i.(iVal))) (λ p, mkInc p.1 p.2) ltac:(intros []; reflexivity).
+
+  (* State of a single node. *)
+  Record NodeSt : Type := mkNodeSt {
+    seen : gset Inc; (* increment operations seen by the node *)
+    count : nat;     (* sum of seen increments *)
+  }.
+
+  (* State of the whole system. *)
+  Record St : Type := mkSt {
+    nodes : gmap nat NodeSt;
+  }.
+
+  (* History of system events (ghost state) used for defining correctness. *)
+  Variant Lb : Type :=
+  | lbReq (inc : Inc)                      (* completed request resulting in increment inc *)
+  | lbShare (nid1 nid2 : nat) (inc : Inc). (* increment inc shared from nid1 to nid2 *)
+
+  (* Initial state of a node: no increments seen and count of 0 *)
+  Definition NodeInit (st : NodeSt) : Prop :=
+    st = mkNodeSt ∅ 0.
+
+  (* Initial state of system: all nodes have initial state *)
+  Definition Init (st : St) : Prop :=
+    map_Forall (λ _, NodeInit) st.(nodes).
+
+  (* Update node state with increment operation *)
+  Definition addInc (node : NodeSt) (inc : Inc) : NodeSt :=
+    mkNodeSt ({[inc]} ∪ node.(seen)) (inc.(iVal) + node.(count)).
+
+  (* Define how the storage system can change:
+     1. a node processes a request or
+     2. a node shares an increment with another *)
+  Variant Step (st : St) : Lb → St → Prop :=
+  (* Construct how the node processes a request: *)
+  | stepReq
+      (* a node in the system, *)
+      (nid : nat) (node : NodeSt)
+      (LOOKUP : st.(nodes) !! nid = Some node)
+      (* an increment whose id is not equal to that of any other increment already performed, and *)
+      (inc : Inc)
+      (FRESH : ∀ nid1 node1
+                 (LOOKUP : st.(nodes) !! nid1 = Some node1)
+                 inc'
+                 (ELEM_OF : inc' ∈ node1.(seen)),
+                 inc'.(iId) ≠ inc.(iId))
+      (* a new system state equal to that of the old except for the specified node, which has the increment added. *) 
+      (st' : St)
+      (NODES : st'.(nodes) = <[nid := addInc node inc]> st.(nodes))
+    (* This constructs a step where the label is lbReq. *)
+    : Step st (lbReq inc) st'
+  | stepShare
+  (* Construct how the nodes share an increment: *)
+      (* two nodes, *)
+      (nid1 : nat) (node1 : NodeSt)
+      (LOOKUP1 : st.(nodes) !! nid1 = Some node1)
+      (nid2 : nat) (node2 : NodeSt)
+      (LOOKUP2 : st.(nodes) !! nid2 = Some node2)
+      (* an increment seen by the first node but not the second node, and *)
+      (inc : Inc)
+      (ELEM_OF : inc ∈ node1.(seen))
+      (NOT_ELEM_OF : inc ∉ node2.(seen))
+      (* a new system state equal to that of the old except for the second node, which has the increment added. *)
+      (st' : St)
+      (NODES : st'.(nodes) = <[nid2 := addInc node2 inc]> st.(nodes))
+    (* This constructs a step where the label is lbShare. *)
+    : Step st (lbShare nid1 nid2 inc) st'.
+
+  #[global] Instance LTS : LTSParams St Lb :=
+    mkLTSParams (mkTSCom Init) Step.
+
+End Impl.
+
+Module ImplCorrect.
+
+  Import Impl.
+
+  Definition countIncs (lbs : list Lb) (incs : gset Inc) : nat :=
+    foldl (λ acc lb,
+      match lb with
+      | lbReq inc =>
+        if decide (inc ∈ incs) then inc.(Impl.iVal) + acc else acc
+      | lbShare _ _ _ => acc
+      end) 0 lbs.
+
+  (* Correctness: For any execution of the system and node in the system, there exists a set of
+     requests whose sum equals the node's count. *)
+  Theorem impl_count_correct
+    {lbs : list Lb} {st : St}
+    (RCH : lreachable lbs st)
+    (nid : nat) (node : NodeSt)
+    (LOOKUP : st.(nodes) !! nid = Some node)
+  : ∃ incs : gset Inc,
+      countIncs lbs incs = node.(count).
+  Admitted.
+
+End ImplCorrect.
+
+
 (** ** Specification: counter *)
 Module Spec.
 
@@ -31,60 +139,6 @@ Module Spec.
 
 End Spec.
 
-(** ** Implementation: replicated counter *)
-Module Impl.
-
-  (* Inc represents a pair: unique increment id, value by which to increment *)
-  Record Inc : Type := mkInc { iId : nat; iVal : nat }.
-
-  #[global] Instance Inc_EqDecision : EqDecision Inc := ltac:(auto_eqdec).
-  #[global] Instance Inc_Countable : Countable Inc :=
-    inj_countable' (λ i, (i.(iId), i.(iVal))) (λ p, mkInc p.1 p.2) ltac:(intros []; reflexivity).
-
-  Record NodeSt : Type := mkNodeSt {
-    seen : gset Inc;
-    count : nat;
-  }.
-
-  Record St : Type := mkSt {
-    nodes : gmap nat NodeSt;
-  }.
-
-  (* The [IncLb] label reports the system-wide count after the step. It is an
-     observer's view, not something node [i] computes. *)
-  Variant Lb : Type :=
-  | lbInc (inc : Inc)
-  | lbTau.
-
-  Definition Init (st : St) : Prop :=
-    map_Forall (λ _ v, v = mkNodeSt ∅ 0) st.(nodes).
-
-  Definition addInc (node : NodeSt) (inc : Inc) : NodeSt :=
-    mkNodeSt ({[inc]} ∪ node.(seen)) (inc.(iVal) + node.(count)).
-
-  Inductive Step (st : St) : Lb → St → Prop :=
-  | stepInc nid node inc st'
-      (LOOKUP : st.(nodes) !! nid = Some node)
-      (FRESH : ∀ nid1 node1
-                 (LOOKUP : st.(nodes) !! nid1 = Some node1)
-                 inc'
-                 (ELEM_OF : inc' ∈ node1.(seen)),
-                 inc'.(iId) ≠ inc.(iId))
-      (NODES : st'.(nodes) = <[nid := addInc node inc]> st.(nodes))
-    : Step st (lbInc inc) st'
-  | stepTau nid1 node1 nid2 node2 inc st'
-      (LOOKUP1 : st.(nodes) !! nid1 = Some node1)
-      (LOOKUP2 : st.(nodes) !! nid2 = Some node2)
-      (ELEM_OF : inc ∈ node1.(seen))
-      (NOT_ELEM_OF : inc ∉ node2.(seen))
-      (NODES : st'.(nodes) = <[nid2 := addInc node2 inc]> st.(nodes))
-    : Step st lbTau st'.
-
-  #[global] Instance LTS : LTSParams St Lb :=
-    mkLTSParams (mkTSCom Init) Step.
-
-End Impl.
-
 Module SpecCorrect.
 
   Import Spec.
@@ -100,26 +154,6 @@ Module SpecCorrect.
 
 End SpecCorrect.
 
-Module ImplCorrect.
-
-  Import Impl.
-
-  Definition countIncs (lbs : list Lb) (incs : gset Inc) : nat :=
-    foldl (λ acc lb,
-      match lb with
-      | lbInc inc =>
-        if decide (inc ∈ incs) then inc.(Impl.iVal) + acc else acc
-      | lbTau => acc
-      end) 0 lbs.
-
-Theorem impl_count_correct
-  {lbs : list Impl.Lb} {st : Impl.St}
-  (RCH : lreachable lbs st)
-  nid node
-  (LOOKUP : st.(Impl.nodes) !! nid = Some node)
-: ∃ incs : gset Inc,
-    countIncs lbs incs = node.(count).
-Admitted.
 
 Definition incSum (incs : gset Inc) : nat :=
   set_fold (λ inc sum, inc.(Impl.iVal) + sum) 0 incs.
@@ -135,8 +169,8 @@ Definition allIncs (st : Impl.St) : gset Inc :=
     (incSum (allIncs implSt) = specSt.(Spec.count));
   LTSLbRel := λ _ _ _ _ _ implLb specLbs,
     match implLb with
-    | Impl.lbInc inc => specLbs = [Spec.lbInc inc.(Impl.iVal)]
-    | Impl.lbTau => specLbs = []
+    | Impl.lbReq inc => specLbs = [Spec.lbReq inc.(Impl.iVal)]
+    | Impl.lbShare => specLbs = []
     end;
   LTSCond := λ _ _ _, True;
 |}.
