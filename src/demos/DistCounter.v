@@ -16,15 +16,15 @@ Module Spec.
   }.
 
   Variant Lb : Type :=
-  | Inc (n : nat).
+  | lbInc (n : nat).
 
   Definition Init (st : St) : Prop :=
-    count st = 0.
+    st.(count) = 0.
 
   Inductive Step (st : St) : Lb → St → Prop :=
-  | stepInc st'
-      (COUNT : st'.(count) = S st.(count))
-    : Step st (Inc st.(count)) st'.
+  | stepInc st' n
+      (COUNT : st'.(count) = st.(count) + n)
+    : Step st (lbInc n) st'.
 
   #[global] Instance LTS : LTSParams St Lb :=
     mkLTSParams (mkTSCom Init) Step.
@@ -34,57 +34,124 @@ End Spec.
 (** ** Implementation: replicated counter *)
 Module Impl.
 
-  (* Node ↦ increment IDs. A finite map is finitely supported by construction;
-     a node absent from the map holds ∅. *)
-  Record St : Type := mkSt {
-    nodes : gmap nat (gset nat);
+  (* Inc represents a pair: unique increment id, value by which to increment *)
+  Record Inc : Type := mkInc { iId : nat; iVal : nat }.
+
+  #[global] Instance Inc_EqDecision : EqDecision Inc := ltac:(auto_eqdec).
+  #[global] Instance Inc_Countable : Countable Inc :=
+    inj_countable' (λ i, (i.(iId), i.(iVal))) (λ p, mkInc p.1 p.2) ltac:(intros []; reflexivity).
+
+  Record NodeSt : Type := mkNodeSt {
+    seen : gset Inc;
+    count : nat;
   }.
 
-  (* The increment IDs held by node [i]. *)
-  Definition nodeIds (nds : gmap nat (gset nat)) (i : nat) : gset nat :=
-    default ∅ (nds !! i).
+  Record St : Type := mkSt {
+    nodes : gmap nat NodeSt;
+  }.
 
-  (* Every increment ID in the system. *)
-  Definition allIds (nds : gmap nat (gset nat)) : gset nat :=
-    map_fold (λ _ v a, v ∪ a) ∅ nds.
-
-  (* σ[i ↦ σ(i) ∪ X] *)
-  Definition addIds (nds : gmap nat (gset nat)) (i : nat) (X : gset nat) : gmap nat (gset nat) :=
-    <[i := nodeIds nds i ∪ X]> nds.
-
-  (* The [Inc] label reports the system-wide count after the step. It is an
+  (* The [IncLb] label reports the system-wide count after the step. It is an
      observer's view, not something node [i] computes. *)
   Variant Lb : Type :=
-  | Inc (n : nat)
-  | Tau.
+  | lbInc (inc : Inc)
+  | lbTau.
 
   Definition Init (st : St) : Prop :=
-    nodes st = ∅.
+    map_Forall (λ _ v, v = mkNodeSt ∅ 0) st.(nodes).
+
+  Definition addInc (node : NodeSt) (inc : Inc) : NodeSt :=
+    mkNodeSt ({[inc]} ∪ node.(seen)) (inc.(iVal) + node.(count)).
 
   Inductive Step (st : St) : Lb → St → Prop :=
-  | stepInc x i st'
-      (FRESH : x ∉ allIds st.(nodes))
-      (NODES : st'.(nodes) = addIds st.(nodes) i {[x]})
-    : Step st (Inc (size (allIds st.(nodes)))) st'
-  | stepTau j X i st'
-      (SSE : X ⊆ nodeIds st.(nodes) j)
-      (NODES : st'.(nodes) = addIds st.(nodes) i X)
-    : Step st Tau st'.
+  | stepInc nid node inc st'
+      (LOOKUP : st.(nodes) !! nid = Some node)
+      (FRESH : ∀ nid1 node1
+                 (LOOKUP : st.(nodes) !! nid1 = Some node1)
+                 inc'
+                 (ELEM_OF : inc' ∈ node1.(seen)),
+                 inc'.(iId) ≠ inc.(iId))
+      (NODES : st'.(nodes) = <[nid := addInc node inc]> st.(nodes))
+    : Step st (lbInc inc) st'
+  | stepTau nid1 node1 nid2 node2 inc st'
+      (LOOKUP1 : st.(nodes) !! nid1 = Some node1)
+      (LOOKUP2 : st.(nodes) !! nid2 = Some node2)
+      (ELEM_OF : inc ∈ node1.(seen))
+      (NOT_ELEM_OF : inc ∉ node2.(seen))
+      (NODES : st'.(nodes) = <[nid2 := addInc node2 inc]> st.(nodes))
+    : Step st lbTau st'.
 
   #[global] Instance LTS : LTSParams St Lb :=
     mkLTSParams (mkTSCom Init) Step.
 
 End Impl.
 
-#[global] Instance DistCounter_LTSRefRel : LTSRefRel Impl.St Spec.St (A:=unit).
-(* := {|
-  LTSStRel := (* TODO *)
-  LTSLbRel := (* TODO *)
-  LTSCond := λ _ _ _, True; (* given *)
-|}. *)
+Module SpecCorrect.
+
+  Import Spec.
+
+  Definition countIncs (lbs : list Lb) : nat :=
+    foldl (λ acc lb, match lb with lbInc v => v + acc end) 0 lbs.
+
+  Theorem spec_count_correct
+    {lbs : list Lb} {st : St}
+    (RCH : lreachable lbs st)
+  : countIncs lbs = st.(count).
+  Admitted.
+
+End SpecCorrect.
+
+Module ImplCorrect.
+
+  Import Impl.
+
+  Definition countIncs (lbs : list Lb) (incs : gset Inc) : nat :=
+    foldl (λ acc lb,
+      match lb with
+      | lbInc inc =>
+        if decide (inc ∈ incs) then inc.(Impl.iVal) + acc else acc
+      | lbTau => acc
+      end) 0 lbs.
+
+Theorem impl_count_correct
+  {lbs : list Impl.Lb} {st : Impl.St}
+  (RCH : lreachable lbs st)
+  nid node
+  (LOOKUP : st.(Impl.nodes) !! nid = Some node)
+: ∃ incs : gset Inc,
+    countIncs lbs incs = node.(count).
 Admitted.
 
-#[global] Instance DistCounter_LTSRefInitStep : LTSRefInitStep Impl.St Spec.St (A:=unit).
-Proof.
-(* TODO *)
+Definition incSum (incs : gset Inc) : nat :=
+  set_fold (λ inc sum, inc.(Impl.iVal) + sum) 0 incs.
+
+Definition allIncs (st : Impl.St) : gset Inc :=
+  map_fold (λ _ node acc, node.(Impl.seen) ∪ acc) ∅ st.(Impl.nodes).
+
+#[global] Instance DistCounter_LTSRefRel : LTSRefRel Impl.St Spec.St (A:=unit) := {|
+  LTSStRel := λ _ _ implSt _ specSt,
+    (∀ nid node
+       (LOOKUP : implSt.(Impl.nodes) !! nid = Some node),
+        incSum node.(Impl.seen) = node.(Impl.count)) ∧
+    (incSum (allIncs implSt) = specSt.(Spec.count));
+  LTSLbRel := λ _ _ _ _ _ implLb specLbs,
+    match implLb with
+    | Impl.lbInc inc => specLbs = [Spec.lbInc inc.(Impl.iVal)]
+    | Impl.lbTau => specLbs = []
+    end;
+  LTSCond := λ _ _ _, True;
+|}.
+
+Lemma DistCounter_LTSRefineInit : LTSRefineInit Impl.St Spec.St (A:=unit).
 Admitted.
+
+Lemma DistCounter_LTSRefineStep : LTSRefineStep Impl.St Spec.St (A:=unit).
+Admitted.
+
+Lemma DistCounter_LTSStepCond : LTSStepCond Impl.St Spec.St (A:=unit).
+Proof. intros ? **. cbn. apply I. Qed.
+
+#[global] Instance DistCounter_LTSRefInitStep : LTSRefInitStep Impl.St Spec.St (A:=unit) := {|
+  ltsRefInitStep := {| lts_refine_step := DistCounter_LTSRefineStep |};
+  lts_refine_init := DistCounter_LTSRefineInit;
+  lts_step_cond := DistCounter_LTSStepCond;
+|}.
