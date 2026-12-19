@@ -32,7 +32,8 @@ Module Impl.
 
   (* History of system events (ghost state) used for defining correctness. *)
   Variant Lb : Type :=
-  | lbReq (inc : Inc)                      (* completed request resulting in increment inc *)
+  | lbWrite (nid : nat) (inc : Inc)        (* completed write request at node nid resulting in increment inc *)
+  | lbRead (nid : nat) (ret : nat)         (* complete read request at node nid resulting in return ret *)
   | lbShare (nid1 nid2 : nat) (inc : Inc). (* increment inc shared from nid1 to nid2 *)
 
   (* Initial state of a node: no increments seen and count of 0 *)
@@ -51,8 +52,8 @@ Module Impl.
      1. a node processes a request or
      2. a node shares an increment with another *)
   Variant Step (st : St) : Lb → St → Prop :=
-  (* Construct how the node processes a request: *)
-  | stepReq
+  (* Construct how the node processes a write request: *)
+  | stepWrite
       (* a node in the system, *)
       (nid : nat) (node : NodeSt)
       (LOOKUP : st.(nodes) !! nid = Some node)
@@ -66,8 +67,15 @@ Module Impl.
       (* a new system state equal to that of the old except for the specified node, which has the increment added. *) 
       (st' : St)
       (NODES : st'.(nodes) = <[nid := addInc node inc]> st.(nodes))
-    (* This constructs a step where the label is lbReq. *)
-    : Step st (lbReq inc) st'
+    (* This constructs a step where the label is lbWrite. *)
+    : Step st (lbWrite nid inc) st'
+  (* Construct how the node processes a read request: *)
+  | stepRead
+      (* a node in the system, *)
+      (nid : nat) (node : NodeSt)
+      (LOOKUP : st.(nodes) !! nid = Some node)
+    (* This constructs a step where the label is lbRead (system state is unchanged). *)
+    : Step st (lbRead nid node.(count)) st
   | stepShare
   (* Construct how the nodes share an increment: *)
       (* two nodes, *)
@@ -97,9 +105,9 @@ Module ImplCorrect.
   Definition countIncs (lbs : list Lb) (incs : gset Inc) : nat :=
     foldl (λ acc lb,
       match lb with
-      | lbReq inc =>
+      | lbWrite _ inc =>
         if decide (inc ∈ incs) then inc.(Impl.iVal) + acc else acc
-      | lbShare _ _ _ => acc
+      | lbRead _ _ | lbShare _ _ _ => acc
       end) 0 lbs.
 
   (* Correctness: For any execution of the system and node in the system, there exists a set of
@@ -119,8 +127,9 @@ End ImplCorrect.
 (** ** Specification: counter *)
 Module Spec.
 
+  (* Abstract state of replicated system *)
   Record St : Type := mkSt {
-    count : nat;
+    incs : gset nat;
   }.
 
   Variant Lb : Type :=
