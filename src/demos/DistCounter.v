@@ -102,23 +102,24 @@ Module ImplCorrect.
 
   Import Impl.
 
-  Definition countIncs (lbs : list Lb) (incs : gset Inc) : nat :=
+  (* Accumulate the set of all increments created in the system *)
+  Definition allIncs (lbs : list Lb) : gset Inc :=
     foldl (λ acc lb,
       match lb with
-      | lbWrite _ inc =>
-        if decide (inc ∈ incs) then inc.(Impl.iVal) + acc else acc
+      | lbWrite _ inc => {[inc]} ∪ acc
       | lbRead _ _ | lbShare _ _ _ => acc
-      end) 0 lbs.
+      end) ∅ lbs.
 
-  (* Correctness: For any execution of the system and node in the system, there exists a set of
-     requests whose sum equals the node's count. *)
+  (* Correctness: For any execution of the system and a subsequent read, there exists a set of
+     increments whose sum equals the returned value. *)
   Theorem impl_count_correct
     {lbs : list Lb} {st : St}
     (RCH : lreachable lbs st)
-    (nid : nat) (node : NodeSt)
-    (LOOKUP : st.(nodes) !! nid = Some node)
-  : ∃ incs : gset Inc,
-      countIncs lbs incs = node.(count).
+    nid ret st'
+    (STEP : st ~[ lbRead nid ret ]~> st')
+  : ∃ incs,
+      incs ⊆ allIncs lbs ∧
+      set_fold (λ inc acc, inc.(iVal) + acc) 0 incs = ret.
   Admitted.
 
 End ImplCorrect.
@@ -127,21 +128,25 @@ End ImplCorrect.
 (** ** Specification: counter *)
 Module Spec.
 
-  (* Abstract state of replicated system *)
+  (* Abstract state of replicated system: all increments ever written *)
   Record St : Type := mkSt {
-    incs : gset nat;
+    incs : listset nat;
   }.
 
   Variant Lb : Type :=
-  | lbInc (n : nat).
+  | lbWrite (n : nat)
+  | lbRead (n : nat).
 
   Definition Init (st : St) : Prop :=
-    st.(count) = 0.
+    st.(incs) = ∅.
 
   Inductive Step (st : St) : Lb → St → Prop :=
-  | stepInc st' n
-      (COUNT : st'.(count) = st.(count) + n)
-    : Step st (lbInc n) st'.
+  | stepWrite st' n
+      (INCS : st'.(incs) = {[n]} ∪ st.(incs))
+    : Step st (lbWrite n) st'
+  | stepRead st' subIncs
+      (SUB_INCS : subIncs ⊆ st.(incs))
+    : Step st (lbRead (set_fold Nat.add 0 subIncs)) st'.
 
   #[global] Instance LTS : LTSParams St Lb :=
     mkLTSParams (mkTSCom Init) Step.
@@ -152,34 +157,36 @@ Module SpecCorrect.
 
   Import Spec.
 
-  Definition countIncs (lbs : list Lb) : nat :=
-    foldl (λ acc lb, match lb with lbInc v => v + acc end) 0 lbs.
+  Definition allIncs (lbs : list Lb) : listset nat :=
+    foldl (λ acc lb, match lb with lbWrite i => {[i]} ∪ acc | lbRead _ => acc end) ∅ lbs.
 
   Theorem spec_count_correct
     {lbs : list Lb} {st : St}
     (RCH : lreachable lbs st)
-  : countIncs lbs = st.(count).
+    ret st'
+    (STEP : st ~[ lbRead ret ]~> st')
+  : ∃ incs,
+      incs ⊆ allIncs lbs ∧
+      set_fold Nat.add 0 incs = ret.
   Admitted.
 
 End SpecCorrect.
 
 
-Definition incSum (incs : gset Inc) : nat :=
-  set_fold (λ inc sum, inc.(Impl.iVal) + sum) 0 incs.
-
-Definition allIncs (st : Impl.St) : gset Inc :=
-  map_fold (λ _ node acc, node.(Impl.seen) ∪ acc) ∅ st.(Impl.nodes).
+Definition incSum (incs : gset Impl.Inc) : nat :=
+  set_fold (λ inc acc, inc.(Impl.iVal) + acc) 0 incs.
 
 #[global] Instance DistCounter_LTSRefRel : LTSRefRel Impl.St Spec.St (A:=unit) := {|
   LTSStRel := λ _ _ implSt _ specSt,
     (∀ nid node
        (LOOKUP : implSt.(Impl.nodes) !! nid = Some node),
-        incSum node.(Impl.seen) = node.(Impl.count)) ∧
-    (incSum (allIncs implSt) = specSt.(Spec.count));
+       set_map Impl.iVal node.(Impl.seen) ⊆ specSt.(Spec.incs) ∧
+       incSum node.(Impl.seen) = node.(Impl.count));
   LTSLbRel := λ _ _ _ _ _ implLb specLbs,
     match implLb with
-    | Impl.lbReq inc => specLbs = [Spec.lbReq inc.(Impl.iVal)]
-    | Impl.lbShare => specLbs = []
+    | Impl.lbWrite nid inc => specLbs = [Spec.lbWrite inc.(Impl.iVal)]
+    | Impl.lbRead nid ret => specLbs = [Spec.lbRead ret]
+    | Impl.lbShare _ _ _ => specLbs = []
     end;
   LTSCond := λ _ _ _, True;
 |}.
